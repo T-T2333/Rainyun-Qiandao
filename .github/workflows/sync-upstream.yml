@@ -1,142 +1,143 @@
-name: 同步上游仓库
-
-# 为 Fork 仓库自动同步上游（LeapYa/Rainyun-Qiandao）更新：
-# 大部分 Fork 用户不关注上游，签到代码过期后无人维护。
-# 本 workflow 每天在北京时间 6:30（签到前 15 分钟）检查上游，
-# 有新提交则自动合并并推送到 Fork 的 main，随后当天的签到即使用最新代码。
-# 在上游仓库自身运行时自动跳过。
-# 手动触发时可勾选 force_sync：丢弃本地所有改动，强制对齐上游。
+name: Sync with upstream
 
 on:
   schedule:
-    - cron: '30 22 * * *'
+    # every 7 days (5, 12, 19, 26; not */7, see note)
+    - cron: '29 3 5,12,19,26 * *'
   workflow_dispatch:
-    inputs:
-      force_sync:
-        description: '强制对齐上游（丢弃本地 main 的所有改动，谨慎使用）'
-        type: boolean
-        default: false
 
 permissions:
   contents: write
 
+# same group as the other maintenance workflow, so two never push at once
+concurrency:
+  group: repo-maintenance
+  cancel-in-progress: false
+
 jobs:
   sync:
+    if: github.repository == 'T-T2333/Rainyun-Qiandao'
     runs-on: ubuntu-latest
-    # 上游仓库自身无需同步（只有 Fork 才需要）
-    if: github.repository != 'LeapYa/Rainyun-Qiandao'
+
     steps:
-      - name: 检出代码（完整历史，合并需要）
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: 同步上游
+      - name: Align main with upstream
         env:
-          FORCE_SYNC: ${{ github.event.inputs.force_sync }}
+          UPSTREAM_REPO: LeapYa/Rainyun-Qiandao
+          UPSTREAM_BRANCH: main
+          LOCAL_BRANCH: main
+          # Fork-only files outside .github/workflows that must survive the
+          # reset. Nothing is needed here: every workflow is preserved
+          # automatically by the .github/workflows rule below.
+          PRESERVE: |
+            .github/keepalive.txt
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git remote add upstream https://github.com/LeapYa/Rainyun-Qiandao.git 2>/dev/null || true
-          git fetch upstream main
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
 
-          # 手动勾选强制对齐：本地 main 直接重置为上游，丢弃全部本地改动
-          if [ "$FORCE_SYNC" = "true" ]; then
-            echo "::warning::已启用强制对齐，本地 main 的所有改动将被丢弃"
-            git reset --hard upstream/main
-            git push --force-with-lease origin main || {
-              echo "::error::强制对齐推送失败（main 受分支保护或远端已有新提交），请手动处理"
-              exit 1
-            }
-            echo "强制对齐完成"
+          LOCAL_SHA=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+
+          echo "local    : $LOCAL_SHA"
+          echo "upstream : $UPSTREAM_SHA"
+
+          if [ "$LOCAL_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "already in sync with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
             exit 0
           fi
 
-          LOCAL=$(git rev-parse HEAD)
-          REMOTE=$(git rev-parse upstream/main)
+          PRESERVED=""
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if git cat-file -e "${LOCAL_SHA}:${f}" 2>/dev/null; then
+              PRESERVED="${PRESERVED} ${f}"
+            fi
+          done <<< "$PRESERVE"
 
-          if [ "$LOCAL" = "$REMOTE" ]; then
-            echo "已是最新，无需同步"
-            exit 0
-          fi
+          # Builds the target tree: upstream content, plus the fork-only files,
+          # plus the fork's own .github/workflows. Runs again on retry.
+          build_tree() {
+            local base="$1"
+            local kept=""
+            local f
 
-          # 上游历史被重写后，老 Fork 与上游没有共同祖先，merge-base 会直接失败
-          if ! BASE=$(git merge-base HEAD upstream/main); then
-            echo "::error::与上游没有共同祖先（上游历史被重写过），自动同步无法进行"
-            echo "::error::保留本地改动：git fetch upstream && git merge upstream/main（手动解冲突）"
-            echo "::error::丢弃本地改动：git fetch upstream && git reset --hard upstream/main && git push --force"
-            echo "::error::或在 Actions 页面手动触发本 workflow 并勾选 force_sync"
-            exit 1
-          fi
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              if git cat-file -e "${base}:${f}" 2>/dev/null; then
+                kept="${kept} ${f}"
+              fi
+            done <<< "$PRESERVE"
 
-          # 本地提交都已包含在上游（patch-id 一致）且工作树与上游完全相同时，
-          # 对齐上游只重写历史、不改动任何内容。
-          # 两个前置条件缺一不可：
-          #   - git cherry 输出非空：无共同祖先时它输出为空但退出码为 0，会被误判
-          #   - git diff --quiet：上游可能已撤销某个改动，而本地重新应用了同一 patch，
-          #     此时 cherry 仍标 -，直接 reset 会丢掉本地内容
-          CHERRY=$(git cherry upstream/main HEAD || true)
-          if [ -n "$CHERRY" ] && ! printf '%s\n' "$CHERRY" | grep -q '^+' \
-             && git diff --quiet HEAD upstream/main; then
-            echo "本地提交均已包含在上游（patch-id 一致），直接对齐上游"
-            git reset --hard upstream/main
-            git push --force-with-lease origin main || {
-              echo "::error::对齐推送失败（main 受分支保护或远端已有新提交），请手动处理"
+            git reset --hard "$UPSTREAM_SHA"
+
+            for f in $kept; do
+              mkdir -p "$(dirname "$f")"
+              git show "${base}:${f}" > "$f"
+            done
+
+            # GITHUB_TOKEN is never allowed to push changes under
+            # .github/workflows ("without `workflows` permission"), and no
+            # permissions: key can grant it. So the fork keeps its own copy of
+            # every workflow file, byte for byte.
+            if git ls-tree -r --name-only "$base" -- .github/workflows | grep -q .; then
+              rm -rf .github/workflows
+              git checkout "$base" -- .github/workflows
+            elif git ls-tree -r --name-only "$UPSTREAM_SHA" -- .github/workflows | grep -q .; then
+              echo "::error::upstream has .github/workflows but this fork does not; GITHUB_TOKEN cannot add them"
               exit 1
-            }
-            echo "同步完成"
-            exit 0
-          fi
+            fi
 
-          # 本地分叉提交的作者全部来自上游（含 Actions 机器人）时，说明本地没有用户自有改动，
-          # 只是持有上游旧版本：即使工作树与上游不同（例如上游整理历史时改过内容），
-          # 对齐到上游也不会丢掉用户自己的东西。
-          # cherry-pick 会保留原作者，所以这里必须给出警告，不能静默对齐。
-          {
-            git log --format='%ae' upstream/main
-            echo '41898282+github-actions[bot]@users.noreply.github.com'
-          } | sort -u > "$RUNNER_TEMP/upstream-authors.txt"
-          LOCAL_AUTHORS=$(git log --no-merges --format='%ae' upstream/main..HEAD | sort -u)
-          if [ -n "$LOCAL_AUTHORS" ] \
-             && ! printf '%s\n' "$LOCAL_AUTHORS" | grep -Fxv -f "$RUNNER_TEMP/upstream-authors.txt" >/dev/null; then
-            LOCAL_COUNT=$(git rev-list --count upstream/main..HEAD)
-            echo "::warning::本地 $LOCAL_COUNT 个提交的作者均来自上游，本地没有自有改动，将对齐到上游最新状态"
-            echo "::warning::本地历史会被重写；如果你在 cherry-pick 之后做过微调，这些微调会丢失"
-            git reset --hard upstream/main
-            git push --force-with-lease origin main || {
-              echo "::error::对齐推送失败（main 受分支保护或远端已有新提交），请手动处理"
-              exit 1
-            }
-            echo "同步完成"
-            exit 0
-          fi
-
-          if [ "$BASE" = "$LOCAL" ]; then
-            # 本地无分叉提交，直接快进
-            echo "快进合并上游更新..."
-            git merge --ff-only upstream/main
-          else
-            # 本地有分叉提交（如保活提交或用户自行修改）。
-            # 冲突时优先保留本地内容（-X ours），其余上游变更照常合入，
-            # 既不破坏 Fork 用户的本地修改，又能拿到上游的功能更新。
-            echo "本地存在分叉提交，执行合并（冲突优先保留本地）..."
-            git merge upstream/main -X ours --no-edit -m "chore: merge upstream changes [skip ci]" || {
-              echo "::error::自动合并失败（存在 -X ours 无法自动解决的结构性冲突），请手动 Sync fork 处理"
-              git merge --abort 2>/dev/null || true
-              exit 1
-            }
-          fi
-
-          git push origin main || {
-            echo "::error::推送失败（main 受分支保护或出现非快进更新），请手动 Sync fork 处理"
-            exit 1
+            git add -A
+            git write-tree
           }
-          echo "同步完成"
 
-          # 合并成功但内容仍与上游不同：冲突处保留了本地版本，上游修复没有合入
-          if ! git diff --quiet HEAD upstream/main; then
-            echo "::warning::同步完成，但以下上游改动未合入（冲突处保留了本地版本）："
-            git diff --stat HEAD upstream/main
-            echo "::warning::需要上游修复时请手动 Sync fork 并解决冲突，或手动触发本 workflow 并勾选 force_sync"
-          fi
+          # Scheduled runs are routinely delayed by minutes or hours, so this can
+          # easily land while one of the repo's own jobs is pushing. The lease
+          # makes that a safe failure rather than a lost commit; retry on top of
+          # whatever the other job left behind so a collision costs nothing.
+          EXPECTED="$LOCAL_SHA"
+          for attempt in 1 2 3; do
+            NEW_TREE=$(build_tree "$EXPECTED")
+            OLD_TREE=$(git rev-parse "${EXPECTED}^{tree}")
+
+            if [ "$NEW_TREE" = "$OLD_TREE" ]; then
+              echo "content already matches upstream, nothing to push"
+              exit 0
+            fi
+
+            git commit -q -m "chore: sync with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHA:0:7})"
+
+            if git push --force-with-lease="refs/heads/${LOCAL_BRANCH}:${EXPECTED}" \
+                 origin "HEAD:${LOCAL_BRANCH}"; then
+              echo "pushed $(git rev-parse HEAD) (tree ${NEW_TREE:0:7}) after ${attempt} attempt(s)"
+              exit 0
+            fi
+
+            echo "push rejected on attempt ${attempt}: the branch moved under us"
+            git fetch -q origin "$LOCAL_BRANCH"
+            EXPECTED=$(git rev-parse "origin/${LOCAL_BRANCH}")
+          done
+
+          echo "::error::could not push after 3 attempts; the branch is being written by something else"
+          exit 1
+
+      - name: Note
+        if: always()
+        run: |
+          {
+            echo "### Synced with LeapYa/Rainyun-Qiandao"
+            echo ""
+            echo "\`.github/workflows/\` is intentionally left at this fork's version."
+            echo "To pull upstream workflow changes in, push them from your own"
+            echo "machine, where your token is allowed to write workflow files."
+          } >> "$GITHUB_STEP_SUMMARY"
